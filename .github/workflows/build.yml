@@ -1,0 +1,450 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project files
+        run: |
+          cat > settings.gradle <<'ENDOFFILE_X'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "AlarmYonetici"
+          include ':app'
+          ENDOFFILE_X
+          cat > build.gradle <<'ENDOFFILE_X'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          ENDOFFILE_X
+          cat > gradle.properties <<'ENDOFFILE_X'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          ENDOFFILE_X
+          mkdir -p app
+          cat > app/build.gradle <<'ENDOFFILE_X'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.alarmyonetici'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.alarmyonetici'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          tasks.withType(JavaCompile) { options.encoding = 'UTF-8' }
+          ENDOFFILE_X
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'ENDOFFILE_X'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.VIBRATE"/>
+              <application
+                  android:label="Alarm Yönetici"
+                  android:allowBackup="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".RingActivity" android:exported="false"
+                      android:showWhenLocked="true" android:turnScreenOn="true"
+                      android:launchMode="singleInstance" android:excludeFromRecents="true"/>
+                  <receiver android:name=".AlarmReceiver" android:exported="false"/>
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                      </intent-filter>
+                  </receiver>
+                  <service android:name=".RingService" android:exported="false"
+                      android:foregroundServiceType="mediaPlayback"/>
+              </application>
+          </manifest>
+          ENDOFFILE_X
+          mkdir -p app/src/main/java/com/alarmyonetici
+          cat > app/src/main/java/com/alarmyonetici/Store.java <<'ENDOFFILE_X'
+          package com.alarmyonetici;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import java.util.ArrayList;
+          import java.util.Calendar;
+          import java.util.Collections;
+          import java.util.List;
+          import java.util.Locale;
+
+          class Store {
+              static class Al {
+                  int id, h, m;
+                  String g;
+                  boolean on, prev;
+                  String t() { return String.format(Locale.US, "%02d:%02d", h, m); }
+                  int mins() { return h * 60 + m; }
+              }
+
+              static final List<Al> list = new ArrayList<>();
+              static boolean vac;
+              static long skipFrom, skipUntil;
+              static int nextId = 1;
+
+              static String clean(String s) {
+                  s = s == null ? "" : s.replace("|", " ").replace("\n", " ").trim();
+                  return s.isEmpty() ? "Genel" : s;
+              }
+
+              static long dayStart(int off) {
+                  Calendar c = Calendar.getInstance();
+                  c.set(Calendar.HOUR_OF_DAY, 0);
+                  c.set(Calendar.MINUTE, 0);
+                  c.set(Calendar.SECOND, 0);
+                  c.set(Calendar.MILLISECOND, 0);
+                  c.add(Calendar.DAY_OF_YEAR, off);
+                  return c.getTimeInMillis();
+              }
+
+              static void add(String g, int h, int m) {
+                  for (Al a : list) if (a.h == h && a.m == m && a.g.equals(g)) return;
+                  Al a = new Al();
+                  a.id = nextId++;
+                  a.h = h;
+                  a.m = m;
+                  a.g = g;
+                  a.prev = true;
+                  a.on = !vac;
+                  list.add(a);
+                  Collections.sort(list, (x, y) -> x.mins() - y.mins());
+              }
+
+              static void load(Context c) {
+                  SharedPreferences p = c.getSharedPreferences("alarms", 0);
+                  list.clear();
+                  vac = p.getBoolean("vac", false);
+                  skipFrom = p.getLong("sf", 0);
+                  skipUntil = p.getLong("su", 0);
+                  nextId = p.getInt("next", 1);
+                  String d = p.getString("data", null);
+                  if (d == null) {
+                      for (int m = 480; m <= 540; m += 10) add("Sabah", m / 60, m % 60);
+                      save(c);
+                      return;
+                  }
+                  for (String line : d.split("\n")) {
+                      if (line.trim().isEmpty()) continue;
+                      String[] f = line.split("\\|", -1);
+                      if (f.length < 6) continue;
+                      try {
+                          Al a = new Al();
+                          a.id = Integer.parseInt(f[0]);
+                          a.h = Integer.parseInt(f[1]);
+                          a.m = Integer.parseInt(f[2]);
+                          a.g = f[3];
+                          a.on = f[4].equals("1");
+                          a.prev = f[5].equals("1");
+                          list.add(a);
+                      } catch (Exception e) { }
+                  }
+                  Collections.sort(list, (x, y) -> x.mins() - y.mins());
+              }
+
+              static void save(Context c) {
+                  StringBuilder sb = new StringBuilder();
+                  for (Al a : list) {
+                      sb.append(a.id).append('|').append(a.h).append('|').append(a.m).append('|')
+                        .append(a.g).append('|').append(a.on ? "1" : "0").append('|')
+                        .append(a.prev ? "1" : "0").append('\n');
+                  }
+                  c.getSharedPreferences("alarms", 0).edit()
+                      .putBoolean("vac", vac).putLong("sf", skipFrom).putLong("su", skipUntil)
+                      .putInt("next", nextId).putString("data", sb.toString()).apply();
+              }
+          }
+          ENDOFFILE_X
+          mkdir -p app/src/main/java/com/alarmyonetici
+          cat > app/src/main/java/com/alarmyonetici/Scheduler.java <<'ENDOFFILE_X'
+          package com.alarmyonetici;
+
+          import android.app.AlarmManager;
+          import android.app.PendingIntent;
+          import android.content.Context;
+          import android.content.Intent;
+          import java.util.Calendar;
+
+          class Scheduler {
+              static PendingIntent pi(Context c, int id) {
+                  Intent i = new Intent(c, AlarmReceiver.class);
+                  i.putExtra("id", id);
+                  return PendingIntent.getBroadcast(c, id, i,
+                      PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              }
+
+              static PendingIntent launchPi(Context c) {
+                  return PendingIntent.getActivity(c, 0, new Intent(c, MainActivity.class),
+                      PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              }
+
+              static long next(Store.Al a) {
+                  Calendar cal = Calendar.getInstance();
+                  cal.set(Calendar.HOUR_OF_DAY, a.h);
+                  cal.set(Calendar.MINUTE, a.m);
+                  cal.set(Calendar.SECOND, 0);
+                  cal.set(Calendar.MILLISECOND, 0);
+                  long now = System.currentTimeMillis();
+                  while (cal.getTimeInMillis() <= now
+                      || (cal.getTimeInMillis() >= Store.skipFrom && cal.getTimeInMillis() < Store.skipUntil)) {
+                      cal.add(Calendar.DAY_OF_YEAR, 1);
+                  }
+                  return cal.getTimeInMillis();
+              }
+
+              static void cancel(Context c, int id) {
+                  AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+                  am.cancel(pi(c, id));
+              }
+
+              static void all(Context c) {
+                  AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+                  for (Store.Al a : Store.list) {
+                      am.cancel(pi(c, a.id));
+                      if (!a.on) continue;
+                      long t = next(a);
+                      try {
+                          am.setAlarmClock(new AlarmManager.AlarmClockInfo(t, launchPi(c)), pi(c, a.id));
+                      } catch (SecurityException e) {
+                          am.set(AlarmManager.RTC_WAKEUP, t, pi(c, a.id));
+                      }
+                  }
+              }
+          }
+          ENDOFFILE_X
+          mkdir -p app/src/main/java/com/alarmyonetici
+          cat > app/src/main/java/com/alarmyonetici/AlarmReceiver.java <<'ENDOFFILE_X'
+          package com.alarmyonetici;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+
+          public class AlarmReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context c, Intent i) {
+                  Store.load(c);
+                  int id = i.getIntExtra("id", -1);
+                  Store.Al hit = null;
+                  for (Store.Al a : Store.list) if (a.id == id) hit = a;
+                  Scheduler.all(c);
+                  long now = System.currentTimeMillis();
+                  boolean skipped = now >= Store.skipFrom && now < Store.skipUntil;
+                  if (hit != null && hit.on && !skipped) {
+                      Intent s = new Intent(c, RingService.class);
+                      s.putExtra("label", hit.t() + " · " + hit.g);
+                      try {
+                          c.startForegroundService(s);
+                      } catch (Exception e) { }
+                  }
+              }
+          }
+          ENDOFFILE_X
+          mkdir -p app/src/main/java/com/alarmyonetici
+          cat > app/src/main/java/com/alarmyonetici/BootReceiver.java <<'ENDOFFILE_X'
+          package com.alarmyonetici;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+
+          public class BootReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context c, Intent i) {
+                  Store.load(c);
+                  Scheduler.all(c);
+              }
+          }
+          ENDOFFILE_X
+          mkdir -p app/src/main/java/com/alarmyonetici
+          cat > app/src/main/java/com/alarmyonetici/RingService.java <<'ENDOFFILE_X'
+          package com.alarmyonetici;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.media.AudioAttributes;
+          import android.media.MediaPlayer;
+          import android.media.RingtoneManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
+
+          public class RingService extends Service {
+              MediaPlayer mp;
+              Vibrator vib;
+              Handler h = new Handler(Looper.getMainLooper());
+
+              @Override
+              public IBinder onBind(Intent i) { return null; }
+
+              @Override
+              public int onStartCommand(Intent i, int flags, int startId) {
+                  if (i != null && "STOP".equals(i.getAction())) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  String label = i != null ? i.getStringExtra("label") : null;
+                  if (label == null) label = "Alarm";
+
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel("ring", "Alarm", NotificationManager.IMPORTANCE_HIGH));
+
+                  Intent ra = new Intent(this, RingActivity.class).putExtra("label", label)
+                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  PendingIntent full = PendingIntent.getActivity(this, 1, ra,
+                      PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                  Intent st = new Intent(this, RingService.class).setAction("STOP");
+                  PendingIntent stop = PendingIntent.getService(this, 2, st,
+                      PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+                  Notification n = new Notification.Builder(this, "ring")
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                      .setContentTitle("Alarm")
+                      .setContentText(label)
+                      .setCategory(Notification.CATEGORY_ALARM)
+                      .setFullScreenIntent(full, true)
+                      .setContentIntent(full)
+                      .addAction(new Notification.Action.Builder(0, "Kapat", stop).build())
+                      .build();
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                  } else {
+                      startForeground(1, n);
+                  }
+
+                  release();
+                  Uri u = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+                  if (u == null) u = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                  try {
+                      mp = new MediaPlayer();
+                      mp.setAudioAttributes(new AudioAttributes.Builder()
+                          .setUsage(AudioAttributes.USAGE_ALARM)
+                          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
+                      mp.setDataSource(this, u);
+                      mp.setLooping(true);
+                      mp.prepare();
+                      mp.start();
+                  } catch (Exception e) { }
+                  try {
+                      vib = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+                      vib.vibrate(VibrationEffect.createWaveform(new long[]{0, 600, 600}, 0));
+                  } catch (Exception e) { }
+
+                  h.removeCallbacksAndMessages(null);
+                  h.postDelayed(this::stopSelf, 60000);
+                  return START_NOT_STICKY;
+              }
+
+              void release() {
+                  try { if (mp != null) { mp.stop(); mp.release(); } } catch (Exception e) { }
+                  mp = null;
+                  try { if (vib != null) vib.cancel(); } catch (Exception e) { }
+              }
+
+              @Override
+              public void onDestroy() {
+                  h.removeCallbacksAndMessages(null);
+                  release();
+                  super.onDestroy();
+              }
+          }
+          ENDOFFILE_X
+          mkdir -p app/src/main/java/com/alarmyonetici
+          cat > app/src/main/java/com/alarmyonetici/RingActivity.java <<'ENDOFFILE_X'
+          package com.alarmyonetici;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          public class RingActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  String label = getIntent().getStringExtra("label");
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  l.setGravity(Gravity.CENTER);
+                  l.setPadding(48, 48, 48, 48);
+                  TextView t = new TextView(this);
+                  t.setText("⏰\n" + (label == null ? "Alarm" : label));
+                  t.setTextSize(34);
+                  t.setGravity(Gravity.CENTER);
+                  Button s = new Button(this);
+                  s.setText("Kapat");
+                  s.setTextSize(24);
+                  s.setOnClickListener(v -> {
+                      startService(new Intent(this, RingService.class).setAction("STOP"));
+                      finish();
+                  });
+                  l.addView(t);
+                  l.addView(s, new LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                  setContentView(l);
+              }
+          }
+          ENDOFFILE_X
+          mkdir -p app/src/main/java/com/alarmyonetici
+          cat > app/src/main/java/com/alarmyonetici/MainActivity.java <<'ENDOFFILE_X'
+          package com.alarmyonetici;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.app.TimePickerDialog;
+          import android.graphics.Typeface;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widge
